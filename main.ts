@@ -27,6 +27,13 @@
 //     buy-and-hold in a falling window, and the dip entries are what let
 //     it participate after sell-offs instead of from the first bar.
 //
+//   * Fresh-bar guard: a symbol with no bar in the current batch has only a
+//     stale latest close, so it is excluded from rankings, buys and the
+//     take-profit check that bar (its history slot is null, not the stale
+//     close repeated) instead of letting an old price fake a dip, a probe
+//     leader or a profit. Rotation sells still go out: exiting a position
+//     that no longer qualifies should not wait for its next bar.
+//
 // Deterministic: no clock, environment or randomness; decisions depend only
 // on the bars and account state the harness sends. Orders cap slippage at
 // 400bps from the latest close so a gap at the fill open cannot force a
@@ -64,9 +71,9 @@ function trailingReturn(symbol: string, bars: number, seq: number): number | nul
 }
 
 /** Buy orders for target symbols not already held, sized by weight, capped by cash and weight room. */
-function buyOrders(state: BarsState, target: Map<string, bigint>): OrderInput[] {
+function buyOrders(state: BarsState, target: Map<string, bigint>, fresh: ReadonlySet<string>): OrderInput[] {
   const minNotional = BigInt(state.hello.fees.min_notional_quote_units);
-  const wanted = [...target].filter(([symbol]) => !state.positions.has(symbol) && state.close(symbol) !== null);
+  const wanted = [...target].filter(([symbol]) => fresh.has(symbol) && !state.positions.has(symbol) && state.close(symbol) !== null);
   if (wanted.length === 0) return [];
   const orders: OrderInput[] = [];
   let cashLeft = state.cash;
@@ -93,9 +100,10 @@ await runBars({
     nextRebalance = state.warmupBars > LOOKBACK ? state.warmupBars : LOOKBACK;
   },
   onBatch(state, batch) {
+    const fresh = new Set(batch.bars.map((b) => b.symbol));
     for (const { symbol } of state.hello.symbols) {
       const closes = history.get(symbol) ?? [];
-      closes.push(state.close(symbol));
+      closes.push(fresh.has(symbol) ? state.close(symbol) : null);
       history.set(symbol, closes);
     }
     if (state.warmingUp) return [];
@@ -104,13 +112,14 @@ await runBars({
     if (pendingBuys !== null) {
       const target = pendingBuys;
       pendingBuys = null;
-      return buyOrders(state, target);
+      return buyOrders(state, target, fresh);
     }
 
     if (batch.seq >= nextRebalance) {
       nextRebalance = batch.seq + REBALANCE_EVERY;
       const ranked = state.hello.symbols
         .map((s) => s.symbol)
+        .filter((symbol) => fresh.has(symbol))
         .map((symbol) => ({ symbol, ret: trailingReturn(symbol, LOOKBACK, batch.seq) }))
         .filter((x): x is { symbol: string; ret: number } => x.ret !== null)
         .sort((a, b) => a.ret - b.ret);
@@ -121,6 +130,7 @@ await runBars({
       if (target.size === 0 && batch.seq >= PROBE_LOOKBACK) {
         const leaders = state.hello.symbols
           .map((s) => s.symbol)
+          .filter((symbol) => fresh.has(symbol))
           .map((symbol) => ({ symbol, ret: trailingReturn(symbol, PROBE_LOOKBACK, batch.seq) }))
           .filter((x): x is { symbol: string; ret: number } => x.ret !== null && x.ret > 0)
           .sort((a, b) => b.ret - a.ret);
@@ -136,12 +146,13 @@ await runBars({
         pendingBuys = target;
         return sells;
       }
-      return buyOrders(state, target);
+      return buyOrders(state, target, fresh);
     }
 
     // Take-profit between rotations.
     const exits: OrderInput[] = [];
     for (const [symbol, p] of state.positions) {
+      if (!fresh.has(symbol)) continue;
       const entry = entryClose.get(symbol);
       const close = state.close(symbol);
       if (entry === undefined || close === null || entry === 0n) continue;
