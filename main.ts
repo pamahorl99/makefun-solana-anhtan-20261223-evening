@@ -33,6 +33,10 @@
 //     close repeated) instead of letting an old price fake a dip, a probe
 //     leader or a profit. Rotation sells still go out: exiting a position
 //     that no longer qualifies should not wait for its next bar.
+//   * Bad-data guard: a non-positive close at either end of a trailing
+//     return makes that return null rather than a fake -100% dip, and
+//     ranking ties break by symbol name, so decisions do not depend on
+//     the order the harness lists the universe in.
 //
 // Deterministic: no clock, environment or randomness; decisions depend only
 // on the bars and account state the harness sends. Orders cap slippage at
@@ -66,7 +70,9 @@ function trailingReturn(symbol: string, bars: number, seq: number): number | nul
   if (!closes) return null;
   const now = closes[seq];
   const then = closes[seq - bars];
-  if (now === null || now === undefined || then === null || then === undefined || then === 0n) return null;
+  // A non-positive close at either end is bad data, not a signal: a zero
+  // current close would otherwise rank as a -100% "dip" and be bought.
+  if (now === null || now === undefined || then === null || then === undefined || now <= 0n || then <= 0n) return null;
   return Number(now) / Number(then) - 1;
 }
 
@@ -122,7 +128,9 @@ await runBars({
         .filter((symbol) => fresh.has(symbol))
         .map((symbol) => ({ symbol, ret: trailingReturn(symbol, LOOKBACK, batch.seq) }))
         .filter((x): x is { symbol: string; ret: number } => x.ret !== null)
-        .sort((a, b) => a.ret - b.ret);
+        // Tie-break by symbol so equal returns rank the same whatever
+        // order the harness lists the universe in.
+        .sort((a, b) => a.ret - b.ret || (a.symbol < b.symbol ? -1 : 1));
       const target = new Map<string, bigint>();
       for (const { symbol, ret } of ranked.slice(0, MAX_DIP_POSITIONS)) {
         if (ret < DIP_THRESHOLD) target.set(symbol, DIP_WEIGHT_BPS);
@@ -133,7 +141,7 @@ await runBars({
           .filter((symbol) => fresh.has(symbol))
           .map((symbol) => ({ symbol, ret: trailingReturn(symbol, PROBE_LOOKBACK, batch.seq) }))
           .filter((x): x is { symbol: string; ret: number } => x.ret !== null && x.ret > 0)
-          .sort((a, b) => b.ret - a.ret);
+          .sort((a, b) => b.ret - a.ret || (a.symbol < b.symbol ? -1 : 1));
         for (const { symbol } of leaders.slice(0, PROBE_TOP)) target.set(symbol, PROBE_WEIGHT_BPS);
       }
       const sells: OrderInput[] = [...state.positions]
